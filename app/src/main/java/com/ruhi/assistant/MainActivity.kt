@@ -351,6 +351,7 @@ class MainActivity : Activity() {
 
             val minBuffer = AudioRecord.getMinBufferSize(
                 sampleRate,
+       
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT
             )
