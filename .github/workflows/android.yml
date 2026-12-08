@@ -39,7 +39,7 @@ jobs:
 
       - name: Download Wake Word Model
         run: |
-          python -m pip install sherpa-onnx click
+          python -m pip install sherpa-onnx click sentencepiece
 
           MODEL=sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01
           URL=https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/$MODEL.tar.bz2
