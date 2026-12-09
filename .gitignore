@@ -1,0 +1,4 @@
+.gradle/
+**/build/
+local.properties
+app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/

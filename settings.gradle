@@ -15,5 +15,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "RUHI"
+rootProject.name = "Rumi"
 include(":app")

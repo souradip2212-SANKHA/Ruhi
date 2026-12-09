@@ -16,10 +16,15 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.view.Gravity
+import android.widget.Button
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.graphics.Color
 import com.k2fsa.sherpa.onnx.*
+import com.ruhi.assistant.brain.OfflineAssistantBrain
+import com.ruhi.assistant.brain.SpeechLanguage
 import java.util.Locale
 
 class MainActivity : Activity() {
@@ -28,8 +33,21 @@ class MainActivity : Activity() {
     private val requestCode = 1001
 
     private lateinit var screen: TextView
+    private lateinit var languageButton: Button
+
+    private val speechLanguages = listOf(
+        SpeechLanguage("Auto", null),
+        SpeechLanguage("বাংলা", "bn-IN"),
+        SpeechLanguage("English", "en-IN"),
+        SpeechLanguage("Hindi / Hinglish", "hi-IN")
+    )
+    private var selectedSpeechLanguageIndex = 0
+    private val brain = OfflineAssistantBrain()
 
     private var tts: TextToSpeech? = null
+    private var ttsInitializationComplete = false
+    private var ttsReady = false
+    private var pendingSpeech: Pair<String, Locale>? = null
     private var recognizer: SpeechRecognizer? = null
 
     private var spotter: KeywordSpotter? = null
@@ -55,8 +73,12 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        selectedSpeechLanguageIndex = getSharedPreferences("rumi_settings", MODE_PRIVATE)
+            .getInt("speech_language_index", 0)
+            .coerceIn(0, speechLanguages.lastIndex)
+
         screen = TextView(this).apply {
-            text = "RUHI\nRumi is starting..."
+            text = "Rumi\nStarting..."
             textSize = 24f
             setTextColor(Color.BLACK)
             gravity = Gravity.CENTER
@@ -64,11 +86,67 @@ class MainActivity : Activity() {
             setPadding(24, 24, 24, 24)
         }
 
-        setContentView(screen)
+        languageButton = Button(this).apply {
+            setOnClickListener {
+                selectedSpeechLanguageIndex =
+                    (selectedSpeechLanguageIndex + 1) % speechLanguages.size
+                getSharedPreferences("rumi_settings", MODE_PRIVATE)
+                    .edit()
+                    .putInt("speech_language_index", selectedSpeechLanguageIndex)
+                    .apply()
+                updateLanguageButton()
+                screen.text = "Rumi\nLanguage set to ${speechLanguages[selectedSpeechLanguageIndex].label}."
+            }
+        }
+        updateLanguageButton()
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(languageButton, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+            addView(screen, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            ))
+        }
+        setContentView(content)
 
         tts = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                tts?.language = Locale("bn", "IN")
+            handler.post {
+                ttsInitializationComplete = true
+                ttsReady = status == TextToSpeech.SUCCESS
+                if (ttsReady) {
+                    tts?.setOnUtteranceProgressListener(
+                        object : UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) = Unit
+
+                            override fun onDone(utteranceId: String?) {
+                                resumeWakeWordAfterSpeech()
+                            }
+
+                            @Suppress("OVERRIDE_DEPRECATION")
+                            override fun onError(utteranceId: String?) {
+                                resumeWakeWordAfterSpeech()
+                            }
+
+                            override fun onError(utteranceId: String?, errorCode: Int) {
+                                resumeWakeWordAfterSpeech()
+                            }
+                        }
+                    )
+                    pendingSpeech?.let { (text, locale) ->
+                        pendingSpeech = null
+                        speakWithOfflineVoice(text, locale)
+                    }
+                } else {
+                    pendingSpeech?.let { (text, locale) ->
+                        pendingSpeech = null
+                        showVoiceUnavailable(locale)
+                    }
+                }
             }
         }
 
@@ -85,7 +163,7 @@ class MainActivity : Activity() {
 
         setupSpeechRecognizer()
 
-        screen.text = "RUHI\nLoading Rumi..."
+        screen.text = "Rumi\nLoading wake-word model..."
 
         Thread {
             try {
@@ -119,7 +197,7 @@ class MainActivity : Activity() {
                     stream = newStream
                     modelReady = true
 
-                    screen.text = "RUHI\nReady. Say Rumi!"
+                    screen.text = "Rumi\nReady. Say Rumi!"
 
                     startIfReady()
                 }
@@ -146,11 +224,11 @@ class MainActivity : Activity() {
             object : RecognitionListener {
 
                 override fun onReadyForSpeech(params: Bundle?) {
-                    screen.text = "RUHI\nListening to your voice..."
+                    screen.text = "Rumi\nListening to your voice..."
                 }
 
                 override fun onBeginningOfSpeech() {
-                    screen.text = "RUHI\nHearing you..."
+                    screen.text = "Rumi\nHearing you..."
                 }
 
                 override fun onRmsChanged(rmsdB: Float) {}
@@ -158,14 +236,13 @@ class MainActivity : Activity() {
                 override fun onBufferReceived(buffer: ByteArray?) {}
 
                 override fun onEndOfSpeech() {
-                    screen.text = "RUHI\nUnderstanding..."
+                    screen.text = "Rumi\nUnderstanding..."
                 }
 
                 override fun onError(error: Int) {
                     recognitionActive = false
 
-                    screen.text =
-                        "RUHI\nRecognition error: $error"
+                    screen.text = "Rumi\n${recognitionErrorMessage(error)}"
 
                     handler.postDelayed({
                         startIfReady()
@@ -183,15 +260,13 @@ class MainActivity : Activity() {
                     val spokenText = matches?.firstOrNull()
 
                     if (!spokenText.isNullOrBlank()) {
-                        screen.text =
-                            "RUHI heard:\n\n$spokenText"
+                        val interpretation = brain.understand(spokenText)
+                        screen.text = "Rumi heard:\n\n$spokenText\n\n${interpretation.summary}"
+                        speakAssistantResponse(interpretation.summary)
                     } else {
-                        screen.text = "RUHI\nCould not understand."
+                        screen.text = "Rumi\nCould not understand."
+                        handler.postDelayed({ startIfReady() }, 1000)
                     }
-
-                    handler.postDelayed({
-                        startIfReady()
-                    }, 1000)
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
@@ -203,7 +278,7 @@ class MainActivity : Activity() {
 
                     if (!partialText.isNullOrBlank()) {
                         screen.text =
-                            "RUHI hearing:\n\n$partialText"
+                            "Rumi hearing:\n\n$partialText"
                     }
                 }
 
@@ -231,10 +306,15 @@ class MainActivity : Activity() {
                 RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
             )
 
-            intent.putExtra(
-                RecognizerIntent.EXTRA_LANGUAGE,
-                "bn-IN"
-            )
+            val selectedLanguage = speechLanguages[selectedSpeechLanguageIndex]
+            if (selectedLanguage.tag != null) {
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, selectedLanguage.tag)
+            } else if (Build.VERSION.SDK_INT < 34) {
+                intent.putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE,
+                    defaultSpeechLanguage()
+                )
+            }
 
             intent.putExtra(
                 RecognizerIntent.EXTRA_PARTIAL_RESULTS,
@@ -246,24 +326,22 @@ class MainActivity : Activity() {
                 3
             )
 
-            if (Build.VERSION.SDK_INT >= 34) {
-                intent.putExtra(
-                    RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION,
-                    true
-                )
-
-                intent.putStringArrayListExtra(
-                    RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES,
-                    arrayListOf("bn-IN", "en-IN", "hi-IN")
-                )
-
+            if (Build.VERSION.SDK_INT >= 34 && selectedLanguage.tag == null) {
                 intent.putExtra(
                     RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH,
                     RecognizerIntent.LANGUAGE_SWITCH_BALANCED
                 )
+                intent.putStringArrayListExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES,
+                    arrayListOf("bn-IN", "en-IN", "hi-IN")
+                )
+                intent.putStringArrayListExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES,
+                    arrayListOf("bn-IN", "en-IN", "hi-IN")
+                )
             }
 
-            screen.text = "RUHI\nListening to you..."
+            screen.text = "Rumi\nListening to you..."
 
             recognizer?.startListening(intent)
 
@@ -273,6 +351,106 @@ class MainActivity : Activity() {
                 "Speech error:\n${e.message}"
 
             startIfReady()
+        }
+    }
+
+    private fun updateLanguageButton() {
+        val selected = speechLanguages[selectedSpeechLanguageIndex]
+        languageButton.text = "Speech language: ${selected.label}  ·  Tap to change"
+    }
+
+    private fun speakAssistantResponse(text: String) {
+        val locale = responseLocale(text)
+        if (!ttsInitializationComplete) {
+            pendingSpeech = text to locale
+            handler.postDelayed({
+                if (pendingSpeech?.first == text) {
+                    pendingSpeech = null
+                    showVoiceUnavailable(locale)
+                }
+            }, 5000)
+            return
+        }
+        if (!ttsReady) {
+            showVoiceUnavailable(locale)
+            return
+        }
+        speakWithOfflineVoice(text, locale)
+    }
+
+    private fun speakWithOfflineVoice(text: String, locale: Locale) {
+        val engine = tts ?: run {
+            showVoiceUnavailable(locale)
+            return
+        }
+        val localVoice = engine.voices
+            ?.asSequence()
+            ?.filterNot { it.isNetworkConnectionRequired }
+            ?.filter { it.locale.language == locale.language }
+            ?.sortedByDescending { it.locale.country == locale.country }
+            ?.firstOrNull()
+
+        if (localVoice == null) {
+            showVoiceUnavailable(locale)
+            return
+        }
+
+        engine.voice = localVoice
+        val result = engine.speak(
+            text,
+            TextToSpeech.QUEUE_FLUSH,
+            Bundle(),
+            "rumi-${System.currentTimeMillis()}"
+        )
+        if (result == TextToSpeech.ERROR) showVoiceUnavailable(locale)
+    }
+
+    private fun responseLocale(text: String): Locale = when {
+        text.any { it in '\u0980'..'\u09FF' } -> Locale.forLanguageTag("bn-IN")
+        text.any { it in '\u0900'..'\u097F' } -> Locale.forLanguageTag("hi-IN")
+        else -> Locale.forLanguageTag("en-IN")
+    }
+
+    private fun showVoiceUnavailable(locale: Locale) {
+        val languageName = when (locale.language) {
+            "bn" -> "Bengali"
+            "hi" -> "Hindi"
+            else -> "English"
+        }
+        screen.append("\n\nOffline $languageName voice is unavailable. Add it in Android Text-to-Speech settings.")
+        handler.postDelayed({ startIfReady() }, 1000)
+    }
+
+    private fun resumeWakeWordAfterSpeech() {
+        handler.post {
+            if (!isFinishing && !isDestroyed) {
+                handler.postDelayed({ startIfReady() }, 300)
+            }
+        }
+    }
+
+    private fun recognitionErrorMessage(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_AUDIO -> "Microphone audio error. Retrying…"
+        SpeechRecognizer.ERROR_CLIENT -> "Recognition was interrupted. Retrying…"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required."
+        SpeechRecognizer.ERROR_NETWORK -> "Speech service network error. Retrying…"
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Speech service timed out. Retrying…"
+        SpeechRecognizer.ERROR_NO_MATCH -> "No speech match. Say Rumi to try again."
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech service is busy. Retrying…"
+        SpeechRecognizer.ERROR_SERVER -> "Speech service error. Retrying…"
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "I did not hear speech. Say Rumi to try again."
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "This language is not supported by the phone's speech service."
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Download this language in the phone's speech settings."
+        else -> "Speech recognition error ($error). Retrying…"
+    }
+
+    private fun defaultSpeechLanguage(): String {
+        val deviceLanguage = Locale.getDefault().language
+        return when (deviceLanguage) {
+            "bn" -> "bn-IN"
+            "hi" -> "hi-IN"
+            "en" -> "en-IN"
+            else -> "en-IN"
         }
     }
 
@@ -383,7 +561,7 @@ class MainActivity : Activity() {
 
             listening = true
 
-            screen.text = "RUHI\nListening for Rumi..."
+            screen.text = "Rumi\nListening for Rumi..."
 
             recordingThread = Thread {
 
